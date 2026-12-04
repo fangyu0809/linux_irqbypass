@@ -7,6 +7,7 @@
 #include <linux/cleanup.h>
 #include <linux/irqchip/riscv-imsic.h>
 #include <linux/msi.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 
 #include "iommu.h"
@@ -178,6 +179,7 @@ static int riscv_iommu_ir_deactivate(struct riscv_iommu_msi_table *msi_table)
 	memset(msi_table->root, 0, array_size(msi_table->nr_ptes, sizeof(*msi_table->root)));
 	msi_table->required_caps = 0;
 	msi_table->owner = NULL;
+	msi_table->blocked = false;
 	msi_table->msi_addr_mask = 0;
 	msi_table->msi_addr_pattern = 0;
 
@@ -261,6 +263,41 @@ static int riscv_iommu_ir_update_target(struct riscv_iommu_msi_table *msi_table,
 	return 0;
 }
 
+/* Called under the IRQ descriptor lock, shared with host affinity changes. */
+static int riscv_iommu_ir_restore_host_msi(struct irq_data *data,
+					   struct riscv_iommu_msi_table *msi_table)
+{
+	const struct cpumask *affinity = irq_data_get_effective_affinity_mask(data);
+	struct msi_msg msg;
+	int ret;
+
+	/* Host affinity is pinned while the device uses the guest MSI. */
+	if (!cpumask_intersects(affinity, cpu_online_mask)) {
+		dev_err_ratelimited(msi_desc_to_dev(irq_data_get_msi_desc(data)),
+				    "IRQ %u: host CPU %u offline on VFIO fallback, stopping VM\n",
+				    data->irq, cpumask_first(affinity));
+		/*
+		 * The source still writes its guest MSI. Fence the table before
+		 * teardown can recycle any of the VM's interrupt files.
+		 */
+		if (!msi_table->blocked) {
+			for (unsigned int i = 0; i < msi_table->nr_ptes; i++)
+				WRITE_ONCE(msi_table->root[i].pte, 0);
+			dma_wmb();
+			riscv_iommu_msi_table_inval_all(msi_table);
+			msi_table->blocked = true;
+		}
+		return -EHOSTDOWN;
+	}
+
+	ret = irq_chip_compose_msi_msg(data, &msg);
+	if (ret)
+		return ret;
+
+	pci_write_msi_msg(data->irq, &msg);
+	return 0;
+}
+
 static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 						       struct riscv_iommu_info *info,
 						       struct riscv_iommu_ir_vcpu_info *vcpu_info,
@@ -272,6 +309,10 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 	if (!vcpu_info) {
 		if (WARN_ON_ONCE(!msi_table->nr_forwarded_irqs || !info->nr_forwarded_irqs))
 			return -EINVAL;
+
+		ret = riscv_iommu_ir_restore_host_msi(data, msi_table);
+		if (ret)
+			return ret;
 
 		if (msi_table->nr_forwarded_irqs == 1) {
 			ret = riscv_iommu_ir_deactivate(msi_table);
@@ -294,18 +335,13 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 		ret = riscv_iommu_ir_activate(msi_table, iommu, vcpu_info);
 		if (ret)
 			return ret;
-
-		msi_table->nr_forwarded_irqs++;
-		info->nr_forwarded_irqs++;
-		irqd_set_forwarded_to_vcpu(data);
-
-		return 0;
-	}
-
-	if (msi_table->owner != vcpu_info->owner ||
-	    msi_table->msi_addr_mask != vcpu_info->msi_addr_mask ||
-	    msi_table->msi_addr_pattern != vcpu_info->msi_addr_pattern)
+	} else if (msi_table->owner != vcpu_info->owner ||
+		   msi_table->msi_addr_mask != vcpu_info->msi_addr_mask ||
+		   msi_table->msi_addr_pattern != vcpu_info->msi_addr_pattern) {
 		return -EOPNOTSUPP;
+	} else if (msi_table->blocked) {
+		return vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD ? -EOPNOTSUPP : 0;
+	}
 
 	if (vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD) {
 		if (!irqd_is_forwarded_to_vcpu(data)) {
@@ -340,6 +376,10 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 		return -EINVAL;
 
 	dev = msi_desc_to_dev(desc);
+	if (vcpu_info && vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD &&
+	    (!dev_is_pci(dev) || !desc->pci.msi_attrib.is_msix))
+		return -EOPNOTSUPP;
+
 	info = dev_iommu_priv_get(dev);
 	if (WARN_ON_ONCE(!info))
 		return -EINVAL;
