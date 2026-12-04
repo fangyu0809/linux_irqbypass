@@ -768,8 +768,6 @@ void kvm_riscv_vcpu_aia_imsic_put(struct kvm_vcpu *vcpu)
 int kvm_riscv_irqfd_unforward(struct kvm_kernel_irqfd *irqfd)
 {
 	struct kvm *kvm = irqfd->kvm;
-	struct irq_data *irq_data;
-	struct msi_msg msg;
 	int ret;
 
 	lockdep_assert_held(&kvm->irqfds.lock);
@@ -777,16 +775,9 @@ int kvm_riscv_irqfd_unforward(struct kvm_kernel_irqfd *irqfd)
 	if (!irqfd->irq_bypass_vcpu)
 		return 0;
 
-	irq_data = irq_get_irq_data(irqfd->producer->irq);
-	if (!irq_data)
-		return -EINVAL;
-
-	ret = irq_chip_compose_msi_msg(irq_data, &msg);
-	if (ret)
-		return ret;
-
-	pci_write_msi_msg(irqfd->producer->irq, &msg);
 	ret = irq_set_vcpu_affinity(irqfd->producer->irq, NULL);
+	if (ret == -EHOSTDOWN)
+		kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
 	if (ret)
 		return ret;
 
@@ -819,6 +810,8 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 		.msi_addr_mask = imsic_msi_addr_mask(kvm),
 	};
 	struct kvm_kernel_irqfd *irqfd;
+	bool retry = target->type != RISCV_IOMMU_IR_TARGET_IMSIC &&
+		     next.type == RISCV_IOMMU_IR_TARGET_IMSIC;
 	int ret;
 
 	lockdep_assert_held(&kvm->irqfds.lock);
@@ -827,20 +820,31 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 	info.target = next;
 
 	list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
-		if (next.type == RISCV_IOMMU_IR_TARGET_INVALID) {
-			if (irqfd->irq_bypass_vcpu != vcpu)
-				continue;
-			ret = kvm_riscv_irqfd_unforward(irqfd);
-		} else {
-			if (!irqfd->irq_bypass_vcpu)
-				continue;
+		if (!irqfd->irq_bypass_vcpu)
+			continue;
+
+		if (next.type != RISCV_IOMMU_IR_TARGET_INVALID) {
 			ret = irq_set_vcpu_affinity(irqfd->producer->irq, &info);
+			if (!ret)
+				continue;
+			if (ret != -EOPNOTSUPP)
+				return ret;
 		}
+
+		/* Drop every reference in a domain which cannot represent next. */
+		ret = kvm_riscv_irqfd_unforward(irqfd);
 		if (ret)
 			return ret;
 	}
 
 	*target = next;
+	/* A flat-only domain may become usable again when all VS-files return. */
+	if (retry) {
+		list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
+			if (!irqfd->irq_bypass_vcpu && !list_empty(&irqfd->list))
+				kvm_riscv_irqfd_forward(irqfd);
+		}
+	}
 	return 0;
 }
 
@@ -1036,8 +1040,10 @@ void kvm_riscv_vcpu_aia_imsic_release(struct kvm_vcpu *vcpu, int expected_cpu)
 			return;
 
 		ret = imsic_set_target(vcpu, imsic_mrif_target(imsic, &imsic->notice));
-		if (KVM_BUG(ret, kvm, "Failed to release vCPU interrupt target: %d\n", ret))
+		if (ret) {
+			kvm_riscv_aia_stop_vm(kvm, "release vCPU interrupt target", ret);
 			return;
+		}
 
 		write_lock(&imsic->vsfile_lock);
 		imsic_vsfile_set_hgei(imsic, -1, -1);
@@ -1114,7 +1120,8 @@ static int imsic_irqfd_can_forward(struct kvm *kvm,
 {
 	lockdep_assert_held(&kvm->irqfds.lock);
 
-	if (!kvm_riscv_aia_initialized(kvm) || irq_entry->type != KVM_IRQ_ROUTING_MSI)
+	if (unlikely(READ_ONCE(kvm->vm_dead)) || !kvm_riscv_aia_initialized(kvm) ||
+	    irq_entry->type != KVM_IRQ_ROUTING_MSI)
 		return -EOPNOTSUPP;
 
 	/*
@@ -1125,11 +1132,6 @@ static int imsic_irqfd_can_forward(struct kvm *kvm,
 	 */
 	if (kvm->arch.aia.mode == KVM_DEV_RISCV_AIA_MODE_EMUL ||
 	    !imsic_irqfd_is_msix(irqfd))
-		return -EOPNOTSUPP;
-
-	if (kvm->arch.aia.mode == KVM_DEV_RISCV_AIA_MODE_AUTO &&
-	    (!smp_load_acquire(&kvm->arch.aia.notices_prepared) ||
-	     !riscv_iommu_irq_supports_mrif(irqfd->producer->irq)))
 		return -EOPNOTSUPP;
 
 	if (!imsic_targets_valid(&kvm->arch.aia)) {
@@ -1174,6 +1176,9 @@ static int imsic_irqfd_forward(struct kvm_kernel_irqfd *irqfd,
 	vcpu_info.msi_addr_pattern = (vcpu->arch.aia_context.imsic_addr >> IMSIC_MMIO_PAGE_SHIFT) &
 				     ~vcpu_info.msi_addr_mask;
 	ret = irq_set_vcpu_affinity(irqfd->producer->irq, &vcpu_info);
+	/* Keep VFIO irqfd delivery if the IRQ chip lacks a forwarding hook. */
+	if (ret == -ENOSYS)
+		return -EOPNOTSUPP;
 	if (ret)
 		return ret;
 
@@ -1221,14 +1226,14 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 	}
 
 	ret = kvm_riscv_irqfd_unforward(irqfd);
-	if (KVM_BUG(ret, kvm, "Failed to redirect IRQ to host delivery: %d\n", ret))
+	if (ret) {
+		kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
 		return;
+	}
 
 	ret = imsic_irqfd_forward(irqfd, new);
-	if (ret == -EOPNOTSUPP)
-		return;
-
-	KVM_BUG(ret, kvm, "Failed to activate IMSIC IRQ bypass: %d\n", ret);
+	if (ret && ret != -EOPNOTSUPP)
+		kvm_riscv_aia_stop_vm(kvm, "activate IMSIC IRQ bypass", ret);
 }
 
 int kvm_riscv_vcpu_aia_imsic_update(struct kvm_vcpu *vcpu)
