@@ -204,6 +204,19 @@ struct riscv_iommu_ir_vm {
 	u64 required_caps;		/* IOMMU capabilities the entries need */
 };
 
+#if defined(CONFIG_RISCV_IOMMU) && defined(CONFIG_RISCV_IMSIC)
+bool riscv_iommu_irq_supports_mrif(unsigned int irq);
+int riscv_iommu_ir_update_vm_target(struct riscv_iommu_ir_vm *vm,
+				    const struct riscv_iommu_ir_target *target);
+#else
+static inline bool riscv_iommu_irq_supports_mrif(unsigned int irq) { return false; }
+static inline int riscv_iommu_ir_update_vm_target(struct riscv_iommu_ir_vm *vm,
+						  const struct riscv_iommu_ir_target *target)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 static inline void riscv_iommu_ir_vm_init(struct riscv_iommu_ir_vm *vm)
 {
 	raw_spin_lock_init(&vm->lock);

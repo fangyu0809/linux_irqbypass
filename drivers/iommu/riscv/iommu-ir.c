@@ -294,18 +294,13 @@ static void riscv_iommu_ir_update_msipte(struct riscv_iommu_ir_vm *vm,
 	riscv_iommu_ir_vm_inval(vm, target->gpa);
 }
 
-static int riscv_iommu_ir_update_target(struct riscv_iommu_info *info,
-					struct riscv_iommu_ir_vm *vm,
-					const struct riscv_iommu_ir_target *target)
+static int riscv_iommu_ir_update_target_locked(struct riscv_iommu_ir_vm *vm,
+					       const struct riscv_iommu_ir_target *target)
 {
 	u64 required_caps = 0;
 	int ret;
 
 	lockdep_assert_held(&vm->lock);
-
-	/* The command must come through a forwarded IRQ of the VM. */
-	if (rcu_access_pointer(info->vm) != vm || WARN_ON_ONCE(!vm->nr_forwarded_irqs))
-		return -EINVAL;
 
 	ret = riscv_iommu_ir_validate_target(vm, target, &required_caps);
 	if (ret)
@@ -322,6 +317,21 @@ static int riscv_iommu_ir_update_target(struct riscv_iommu_info *info,
 		vm->required_caps &= ~RISCV_IOMMU_CAPABILITIES_MSI_MRIF;
 	return 0;
 }
+
+/*
+ * The VM owns the table even if its last irqfd went away after a failed
+ * revocation. Keep its targets reachable until hardware has stopped using it.
+ */
+int riscv_iommu_ir_update_vm_target(struct riscv_iommu_ir_vm *vm,
+				    const struct riscv_iommu_ir_target *target)
+{
+	guard(raw_spinlock_irqsave)(&vm->lock);
+	if (!vm->nr_forwarded_irqs)
+		return 0;
+
+	return riscv_iommu_ir_update_target_locked(vm, target);
+}
+EXPORT_SYMBOL_GPL(riscv_iommu_ir_update_vm_target);
 
 /* @msi_table is the association of the S2 the device is attached to. */
 static int riscv_iommu_ir_forward(struct irq_data *data, struct riscv_iommu_info *info,
@@ -468,7 +478,10 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 	if (!vcpu_info) {
 		ret = riscv_iommu_ir_unforward(data, info, vm);
 	} else if (vcpu_info->cmd == RISCV_IOMMU_IR_UPDATE_TARGET) {
-		ret = riscv_iommu_ir_update_target(info, vm, &vcpu_info->target);
+		if (rcu_access_pointer(info->vm) != vm || WARN_ON_ONCE(!vm->nr_forwarded_irqs))
+			ret = -EINVAL;
+		else
+			ret = riscv_iommu_ir_update_target_locked(vm, &vcpu_info->target);
 	} else if (irqd_is_forwarded_to_vcpu(data)) {
 		/* Forwarding again changes nothing, even while the device is blocked. */
 		ret = rcu_access_pointer(info->vm) == vm ? 0 : -EINVAL;
@@ -491,6 +504,31 @@ static struct irq_chip riscv_iommu_ir_irq_chip = {
 	.irq_set_affinity	= riscv_iommu_ir_irq_set_affinity,
 	.irq_set_vcpu_affinity	= riscv_iommu_ir_irq_set_vcpu_affinity,
 };
+
+/* The connected producer pins the MSI-X descriptor and its IRQ domain. */
+bool riscv_iommu_irq_supports_mrif(unsigned int irq)
+{
+	struct irq_data *data = irq_get_irq_data(irq);
+	struct riscv_iommu_info *info;
+	struct msi_desc *desc;
+
+	for (; data; data = data->parent_data)
+		if (irq_data_get_irq_chip(data) == &riscv_iommu_ir_irq_chip)
+			break;
+	if (!data)
+		return false;
+
+	desc = irq_data_get_msi_desc(data);
+	if (!desc || !desc->pci.msi_attrib.is_msix)
+		return false;
+
+	info = dev_iommu_priv_get(msi_desc_to_dev(desc));
+	guard(rcu)();
+	return riscv_iommu_msi_table_rcu(info) &&
+	       riscv_iommu_ir_caps_supported(info, RISCV_IOMMU_CAPABILITIES_MSI_FLAT |
+						   RISCV_IOMMU_CAPABILITIES_MSI_MRIF);
+}
+EXPORT_SYMBOL_GPL(riscv_iommu_irq_supports_mrif);
 
 static int riscv_iommu_ir_irq_domain_alloc_irqs(struct irq_domain *irqdomain,
 						unsigned int irq_base, unsigned int nr_irqs,
