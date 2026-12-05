@@ -4,6 +4,7 @@
  *
  * Copyright (c) 2026 Qualcomm Technologies, Inc.
  */
+#include <linux/atomic.h>
 #include <linux/cleanup.h>
 #include <linux/irqchip/riscv-imsic.h>
 #include <linux/msi.h>
@@ -11,6 +12,8 @@
 #include <linux/slab.h>
 
 #include "iommu.h"
+
+static atomic_long_t riscv_iommu_ir_binding_id = ATOMIC_LONG_INIT(0);
 
 static int riscv_iommu_ir_irq_set_affinity(struct irq_data *data,
 					   const struct cpumask *mask, bool force)
@@ -171,6 +174,8 @@ static int riscv_iommu_ir_activate(struct riscv_iommu_msi_table *msi_table,
 	}
 
 	msi_table->required_caps = required_caps;
+	/* An IRQ may outlive this table. Give each activation a distinct ID. */
+	msi_table->binding_id = atomic_long_inc_return(&riscv_iommu_ir_binding_id);
 	msi_table->owner = vcpu_info->owner;
 	msi_table->msi_addr_mask = vcpu_info->msi_addr_mask;
 	msi_table->msi_addr_pattern = vcpu_info->msi_addr_pattern;
@@ -187,6 +192,7 @@ static int riscv_iommu_ir_deactivate(struct riscv_iommu_msi_table *msi_table)
 
 	memset(msi_table->root, 0, array_size(msi_table->nr_ptes, sizeof(*msi_table->root)));
 	msi_table->required_caps = 0;
+	msi_table->binding_id = 0;
 	msi_table->owner = NULL;
 	msi_table->blocked = false;
 	msi_table->msi_addr_mask = 0;
@@ -237,7 +243,6 @@ static void riscv_iommu_ir_update_msipte(struct riscv_iommu_msi_table *msi_table
 		WRITE_ONCE(msipte->mrif_info, new.mrif_info);
 		dma_wmb();
 		WRITE_ONCE(msipte->pte, new.pte);
-		return;
 	}
 
 	dma_wmb();
@@ -245,9 +250,9 @@ static void riscv_iommu_ir_update_msipte(struct riscv_iommu_msi_table *msi_table
 }
 
 static int riscv_iommu_ir_update_target(struct riscv_iommu_msi_table *msi_table,
-					struct riscv_iommu_ir_vcpu_info *vcpu_info)
+					struct riscv_iommu_ir_vcpu_info *vcpu_info,
+					const struct riscv_iommu_ir_target *target)
 {
-	const struct riscv_iommu_ir_target *target = &vcpu_info->target;
 	struct riscv_iommu_msipte *msipte;
 	u64 required_caps = 0;
 	size_t idx;
@@ -264,11 +269,37 @@ static int riscv_iommu_ir_update_target(struct riscv_iommu_msi_table *msi_table,
 	idx = riscv_iommu_ir_extract(target->gpa >> IMSIC_MMIO_PAGE_SHIFT,
 				     msi_table->msi_addr_mask);
 	msipte = &msi_table->root[idx];
-	if (!(READ_ONCE(msipte->pte) & RISCV_IOMMU_MSIPTE_V))
-		return -EINVAL;
 
 	riscv_iommu_ir_update_msipte(msi_table, msipte, target);
 	msi_table->required_caps = required_caps;
+	return 0;
+}
+
+static int riscv_iommu_ir_clear_target(struct riscv_iommu_msi_table *msi_table,
+				       struct riscv_iommu_ir_vcpu_info *vcpu_info)
+{
+	u64 gpa = vcpu_info->target.gpa;
+	struct riscv_iommu_msipte *msipte;
+	size_t idx;
+
+	if (!IS_ALIGNED(gpa, IMSIC_MMIO_PAGE_SZ) ||
+	    ((gpa >> IMSIC_MMIO_PAGE_SHIFT) & ~msi_table->msi_addr_mask) !=
+		    msi_table->msi_addr_pattern)
+		return -EINVAL;
+
+	idx = riscv_iommu_ir_extract(gpa >> IMSIC_MMIO_PAGE_SHIFT,
+				     msi_table->msi_addr_mask);
+	msipte = &msi_table->root[idx];
+
+	if (!READ_ONCE(msipte->pte) && !READ_ONCE(msipte->mrif_info))
+		return 0;
+
+	/* A cached MRIF entry may still read mrif_info, so clear it last. */
+	WRITE_ONCE(msipte->pte, 0);
+	dma_wmb();
+	riscv_iommu_msi_table_inval(msi_table, gpa);
+	WRITE_ONCE(msipte->mrif_info, 0);
+
 	return 0;
 }
 
@@ -279,6 +310,9 @@ static int riscv_iommu_ir_restore_host_msi(struct irq_data *data,
 	const struct cpumask *affinity = irq_data_get_effective_affinity_mask(data);
 	struct msi_msg msg;
 	int ret;
+
+	if (!irqd_is_forwarded_to_vcpu(data))
+		return 0;
 
 	/* Host affinity is pinned while the device uses the guest MSI. */
 	if (!cpumask_intersects(affinity, cpu_online_mask)) {
@@ -304,7 +338,20 @@ static int riscv_iommu_ir_restore_host_msi(struct irq_data *data,
 		return ret;
 
 	pci_write_msi_msg(data->irq, &msg);
+	irqd_clr_forwarded_to_vcpu(data);
+	msi_table->nr_forwarded_irqs--;
 	return 0;
+}
+
+static void riscv_iommu_ir_unbind(struct irq_data *data, struct riscv_iommu_info *info,
+				  struct riscv_iommu_msi_table *msi_table)
+{
+	lockdep_assert_held(&msi_table->lock);
+
+	data->chip_data = NULL;
+	info->nr_bound_irqs--;
+	if (!--msi_table->nr_bound_irqs)
+		riscv_iommu_ir_deactivate(msi_table);
 }
 
 static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
@@ -313,31 +360,27 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 						       struct riscv_iommu_msi_table *msi_table)
 {
 	struct riscv_iommu_device *iommu = data->domain->host_data;
+	unsigned long binding_id = (unsigned long)irq_data_get_irq_chip_data(data);
 	int ret;
 
+	/* Only account this IRQ against the currently attached table. */
+	if (binding_id && binding_id != msi_table->binding_id)
+		return -EOPNOTSUPP;
+
 	if (!vcpu_info) {
-		if (WARN_ON_ONCE(!msi_table->nr_forwarded_irqs || !info->nr_forwarded_irqs))
+		if (WARN_ON_ONCE(!msi_table->nr_bound_irqs || !info->nr_bound_irqs))
 			return -EINVAL;
 
 		ret = riscv_iommu_ir_restore_host_msi(data, msi_table);
 		if (ret)
 			return ret;
 
-		if (msi_table->nr_forwarded_irqs == 1) {
-			ret = riscv_iommu_ir_deactivate(msi_table);
-			if (ret)
-				return ret;
-		}
-
-		msi_table->nr_forwarded_irqs--;
-		info->nr_forwarded_irqs--;
-		irqd_clr_forwarded_to_vcpu(data);
-
+		riscv_iommu_ir_unbind(data, info, msi_table);
 		return 0;
 	}
 
-	if (!msi_table->nr_forwarded_irqs) {
-		if (vcpu_info->cmd == RISCV_IOMMU_IR_UPDATE_TARGET ||
+	if (!msi_table->nr_bound_irqs) {
+		if (vcpu_info->cmd != RISCV_IOMMU_IR_FORWARD ||
 		    irqd_is_forwarded_to_vcpu(data))
 			return -EINVAL;
 
@@ -349,19 +392,50 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 		   msi_table->msi_addr_pattern != vcpu_info->msi_addr_pattern) {
 		return -EOPNOTSUPP;
 	} else if (msi_table->blocked) {
+		if (vcpu_info->cmd == RISCV_IOMMU_IR_SUSPEND)
+			return riscv_iommu_ir_restore_host_msi(data, msi_table);
 		return vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD ? -EOPNOTSUPP : 0;
+	} else if (vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD && !msi_table->nr_forwarded_irqs) {
+		/* Reconcile the current targets before restoring the first guest message. */
+		if (!vcpu_info->targets || !vcpu_info->nr_targets ||
+		    vcpu_info->nr_targets > msi_table->nr_ptes)
+			return -EINVAL;
+		for (unsigned int i = 0; i < vcpu_info->nr_targets; i++) {
+			ret = riscv_iommu_ir_update_target(msi_table, vcpu_info,
+							   &vcpu_info->targets[i]);
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD) {
+		if (!binding_id) {
+			msi_table->nr_bound_irqs++;
+			info->nr_bound_irqs++;
+			data->chip_data = (void *)msi_table->binding_id;
+		}
 		if (!irqd_is_forwarded_to_vcpu(data)) {
 			msi_table->nr_forwarded_irqs++;
-			info->nr_forwarded_irqs++;
 			irqd_set_forwarded_to_vcpu(data);
 		}
 		return 0;
 	}
 
-	return riscv_iommu_ir_update_target(msi_table, vcpu_info);
+	if (vcpu_info->cmd == RISCV_IOMMU_IR_SUSPEND) {
+		ret = riscv_iommu_ir_restore_host_msi(data, msi_table);
+		if (ret || msi_table->nr_forwarded_irqs)
+			return ret;
+
+		/* All sources now use host delivery. Fence the old file before reuse. */
+		return riscv_iommu_ir_clear_target(msi_table, vcpu_info);
+	}
+
+	ret = riscv_iommu_ir_update_target(msi_table, vcpu_info, &vcpu_info->target);
+	if (ret != -EOPNOTSUPP || msi_table->nr_forwarded_irqs)
+		return ret;
+
+	/* A parked flat-only table has no entry for an MRIF target. */
+	return riscv_iommu_ir_clear_target(msi_table, vcpu_info);
 }
 
 static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg)
@@ -373,11 +447,12 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 	struct device *dev;
 	int ret;
 
-	if (!vcpu_info && !irqd_is_forwarded_to_vcpu(data))
+	if (!vcpu_info && !irq_data_get_irq_chip_data(data))
 		return 0;
 
 	if (vcpu_info && vcpu_info->cmd != RISCV_IOMMU_IR_FORWARD &&
-	    (vcpu_info->cmd != RISCV_IOMMU_IR_UPDATE_TARGET || !irqd_is_forwarded_to_vcpu(data)))
+	    ((vcpu_info->cmd != RISCV_IOMMU_IR_UPDATE_TARGET &&
+	      vcpu_info->cmd != RISCV_IOMMU_IR_SUSPEND) || !irq_data_get_irq_chip_data(data)))
 		return -EINVAL;
 
 	desc = irq_data_get_msi_desc(data);
@@ -482,9 +557,47 @@ static int riscv_iommu_ir_irq_domain_alloc_irqs(struct irq_domain *irqdomain,
 	return 0;
 }
 
+static void riscv_iommu_ir_irq_domain_free_irqs(struct irq_domain *domain,
+						unsigned int virq, unsigned int nr_irqs)
+{
+	for (unsigned int i = 0; i < nr_irqs; i++) {
+		struct irq_data *data = irq_domain_get_irq_data(domain, virq + i);
+		struct riscv_iommu_msi_table *table;
+		struct riscv_iommu_info *info;
+
+		/* A successful unforward has already dropped the binding. */
+		if (!data || !data->chip_data)
+			continue;
+
+		/*
+		 * Restoring the host MSI may have failed with its CPU offline.
+		 * The vector is now disabled, so retire the binding without
+		 * programming the device or touching a replacement table.
+		 */
+		info = dev_iommu_priv_get(msi_desc_to_dev(irq_data_get_msi_desc(data)));
+		guard(rcu)();
+		table = riscv_iommu_msi_table_rcu(info);
+		if (!table)
+			continue;
+
+		guard(raw_spinlock_irqsave)(&table->lock);
+		if (table != riscv_iommu_msi_table_rcu(info) ||
+		    table->binding_id != (unsigned long)data->chip_data)
+			continue;
+
+		if (irqd_is_forwarded_to_vcpu(data)) {
+			irqd_clr_forwarded_to_vcpu(data);
+			table->nr_forwarded_irqs--;
+		}
+		riscv_iommu_ir_unbind(data, info, table);
+	}
+
+	irq_domain_free_irqs_parent(domain, virq, nr_irqs);
+}
+
 static const struct irq_domain_ops riscv_iommu_ir_irq_domain_ops = {
 	.alloc			= riscv_iommu_ir_irq_domain_alloc_irqs,
-	.free			= irq_domain_free_irqs_parent,
+	.free			= riscv_iommu_ir_irq_domain_free_irqs,
 };
 
 static const struct msi_parent_ops riscv_iommu_ir_msi_parent_ops = {
