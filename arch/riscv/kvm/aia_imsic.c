@@ -13,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqchip/riscv-imsic.h>
+#include <linux/irqdesc.h>
 #include <linux/kvm_host.h>
 #include <linux/kvm_irqfd.h>
 #include <linux/math.h>
@@ -765,6 +766,16 @@ void kvm_riscv_vcpu_aia_imsic_put(struct kvm_vcpu *vcpu)
 	raw_spin_unlock_irqrestore(&imsic->hgei_lock, flags);
 }
 
+static int imsic_restore_host_irq(struct kvm_kernel_irqfd *irqfd,
+				  struct riscv_iommu_ir_vcpu_info *info)
+{
+	int ret = irq_set_vcpu_affinity(irqfd->producer->irq, info);
+
+	if (ret == -EHOSTDOWN)
+		kvm_riscv_aia_stop_vm(irqfd->kvm, "restore host IRQ delivery", ret);
+	return ret;
+}
+
 int kvm_riscv_irqfd_unforward(struct kvm_kernel_irqfd *irqfd)
 {
 	struct kvm *kvm = irqfd->kvm;
@@ -775,9 +786,7 @@ int kvm_riscv_irqfd_unforward(struct kvm_kernel_irqfd *irqfd)
 	if (!irqfd->irq_bypass_vcpu)
 		return 0;
 
-	ret = irq_set_vcpu_affinity(irqfd->producer->irq, NULL);
-	if (ret == -EHOSTDOWN)
-		kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
+	ret = imsic_restore_host_irq(irqfd, NULL);
 	if (ret)
 		return ret;
 
@@ -794,6 +803,17 @@ static u64 imsic_msi_addr_mask(struct kvm *kvm)
 	       (BIT_ULL(aia->nr_hart_bits + aia->nr_guest_bits) - 1);
 }
 
+/* irqfds.lock keeps the connected producer alive across the state lookup. */
+static bool imsic_irqfd_forwarded(struct kvm_kernel_irqfd *irqfd)
+{
+	struct irq_data *data = irq_get_irq_data(irqfd->producer->irq);
+	struct irq_desc *desc = irq_data_to_desc(data);
+
+	lockdep_assert_held(&irqfd->kvm->irqfds.lock);
+	guard(raw_spinlock_irqsave)(&desc->lock);
+	return irqd_is_forwarded_to_vcpu(data);
+}
+
 /*
  * Every connected producer remains on this list until del_producer, even
  * after irqfd deassignment has removed it from kvm->irqfds.items. A table
@@ -805,7 +825,6 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 	struct kvm_aia *aia = &kvm->arch.aia;
 	struct riscv_iommu_ir_target *target = &aia->targets[vcpu->vcpu_idx];
 	struct riscv_iommu_ir_vcpu_info info = {
-		.cmd = RISCV_IOMMU_IR_UPDATE_TARGET,
 		.owner = kvm,
 		.msi_addr_mask = imsic_msi_addr_mask(kvm),
 	};
@@ -824,6 +843,7 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 			continue;
 
 		if (next.type != RISCV_IOMMU_IR_TARGET_INVALID) {
+			info.cmd = RISCV_IOMMU_IR_UPDATE_TARGET;
 			ret = irq_set_vcpu_affinity(irqfd->producer->irq, &info);
 			if (!ret)
 				continue;
@@ -831,8 +851,9 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 				return ret;
 		}
 
-		/* Drop every reference in a domain which cannot represent next. */
-		ret = kvm_riscv_irqfd_unforward(irqfd);
+		/* Keep the domain's MSI table installed while VFIO delivers the IRQ. */
+		info.cmd = RISCV_IOMMU_IR_SUSPEND;
+		ret = imsic_restore_host_irq(irqfd, &info);
 		if (ret)
 			return ret;
 	}
@@ -841,8 +862,13 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 	/* A flat-only domain may become usable again when all VS-files return. */
 	if (retry) {
 		list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
-			if (!irqfd->irq_bypass_vcpu && !list_empty(&irqfd->list))
-				kvm_riscv_irqfd_forward(irqfd);
+			if (!list_empty(&irqfd->list) &&
+			    (!irqfd->irq_bypass_vcpu || !imsic_irqfd_forwarded(irqfd))) {
+				ret = kvm_riscv_irqfd_forward(irqfd);
+				if (ret && ret != -EOPNOTSUPP)
+					pr_warn_ratelimited("KVM: failed to resume bypass for IRQ %d: %d\n",
+							    irqfd->producer->irq, ret);
+			}
 		}
 	}
 	return 0;
@@ -1200,6 +1226,7 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 	struct kvm *kvm = irqfd->kvm;
 	struct kvm_vcpu *vcpu;
 	struct msi_msg msg;
+	bool forwarded;
 	int ret;
 
 	if (old->type == KVM_IRQ_ROUTING_MSI &&
@@ -1212,11 +1239,10 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 	 * still resolves to a vIMSIC. The active MSI page table covers
 	 * every vIMSIC page of the VM, so re-pointing the forwarding
 	 * vCPU and rewriting the device message is sufficient. No
-	 * IOMMU command is issued, so the IRQ descriptor lock is never
-	 * taken under irqfds.lock.
+	 * IOMMU command is issued.
 	 */
-	if (irqfd->irq_bypass_vcpu &&
-	    !imsic_irqfd_can_forward(kvm, irqfd, new, &vcpu)) {
+	forwarded = irqfd->irq_bypass_vcpu && imsic_irqfd_forwarded(irqfd);
+	if (forwarded && !imsic_irqfd_can_forward(kvm, irqfd, new, &vcpu)) {
 		irqfd->irq_bypass_vcpu = vcpu;
 		msg.address_hi = new->msi.address_hi;
 		msg.address_lo = new->msi.address_lo;
@@ -1225,10 +1251,12 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 		return;
 	}
 
-	ret = kvm_riscv_irqfd_unforward(irqfd);
-	if (ret) {
-		kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
-		return;
+	if (forwarded) {
+		ret = kvm_riscv_irqfd_unforward(irqfd);
+		if (ret) {
+			kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
+			return;
+		}
 	}
 
 	ret = imsic_irqfd_forward(irqfd, new);
