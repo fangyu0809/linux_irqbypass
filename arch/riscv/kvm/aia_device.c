@@ -754,9 +754,6 @@ void kvm_riscv_aia_destroy_vm(struct kvm *kvm)
 {
 	struct riscv_iommu_ir_vm *vm;
 
-	/* irqfds are gone, but re-forwarding may still be queued. */
-	cancel_work_sync(&kvm->arch.aia.reforward_work);
-
 	/* Proceed only if AIA was initialized successfully */
 	if (!kvm_riscv_aia_initialized(kvm))
 		return;

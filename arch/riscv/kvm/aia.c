@@ -9,6 +9,7 @@
 
 #include <linux/kernel.h>
 #include <linux/bitops.h>
+#include <linux/cpuhotplug.h>
 #include <linux/irq.h>
 #include <linux/irqchip/riscv-imsic.h>
 #include <linux/irqdomain.h>
@@ -29,6 +30,7 @@ struct aia_hgei_control {
 };
 static DEFINE_PER_CPU(struct aia_hgei_control, aia_hgei);
 static int hgei_parent_irq;
+static int notice_hp_state;
 
 atomic_t kvm_riscv_aia_nr_hgei;
 unsigned int kvm_riscv_aia_max_ids;
@@ -691,8 +693,11 @@ void kvm_riscv_aia_disable(void)
 		 */
 		raw_spin_unlock_irqrestore(&hgctrl->lock, flags);
 
-		/* Notify IMSIC */
-		kvm_riscv_vcpu_aia_imsic_release(vcpu);
+		/*
+		 * The vCPU may have acquired a VS-file on another hart since
+		 * the owner lookup. Only release this hart's file.
+		 */
+		kvm_riscv_vcpu_aia_imsic_release(vcpu, smp_processor_id());
 
 		/*
 		 * Wakeup VCPU if it was blocked so that it can
@@ -736,10 +741,24 @@ int kvm_riscv_aia_init(void)
 	if (rc)
 		return rc;
 
+	/*
+	 * Notices are allocated when a producer connects. CPU hotplug only
+	 * needs to move them before their target hart stops taking interrupts.
+	 */
+	rc = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "kvm/riscv:mrif",
+				       NULL, kvm_riscv_aia_notice_offline);
+	if (rc < 0) {
+		aia_hgei_exit();
+		return rc;
+	}
+	/* Save the dynamic state ID for error unwind and AIA teardown. */
+	notice_hp_state = rc;
+
 	/* Register device operations */
 	rc = kvm_register_device_ops(&kvm_riscv_aia_device_ops,
 				     KVM_DEV_TYPE_RISCV_AIA);
 	if (rc) {
+		cpuhp_remove_state_nocalls(notice_hp_state);
 		aia_hgei_exit();
 		return rc;
 	}
@@ -757,6 +776,8 @@ void kvm_riscv_aia_exit(void)
 
 	/* Unregister device operations */
 	kvm_unregister_device_ops(KVM_DEV_TYPE_RISCV_AIA);
+
+	cpuhp_remove_state_nocalls(notice_hp_state);
 
 	/* Cleanup the HGEI state */
 	aia_hgei_exit();

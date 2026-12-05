@@ -52,6 +52,9 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 
 void kvm_arch_destroy_vm(struct kvm *kvm)
 {
+	/* irqfds are gone; finish any pending retry before freeing its targets. */
+	cancel_work_sync(&kvm->arch.aia.reforward_work);
+	kvm_riscv_aia_free_notices(kvm);
 	kvm_destroy_vcpus(kvm);
 
 	kvm_riscv_aia_destroy_vm(kvm);
