@@ -58,6 +58,13 @@ config VFIO_PCI_ZDEV_KVM
 config VFIO_PCI_DMABUF
 	def_bool y if VFIO_PCI_CORE && PCI_P2PDMA && DMA_SHARED_BUFFER
 
+config E1000E_VFIO_TEST
+	tristate "VFIO migration for QEMU test e1000e"
+	depends on VFIO_PCI_CORE
+	help
+	  Support the private migration controller of the emulated e1000e for
+	  nested VFIO tests. Bind the NIC explicitly using driver_override.
+
 source "drivers/vfio/pci/mlx5/Kconfig"
 
 source "drivers/vfio/pci/ism/Kconfig"
