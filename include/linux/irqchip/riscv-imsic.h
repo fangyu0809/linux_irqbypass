@@ -163,10 +163,13 @@ struct riscv_iommu_ir_target {
 
 /*
  * FORWARD enables forwarding for one IRQ and provides the complete target array
- * so the first forwarded IRQ can initialize the domain MSI table. UPDATE_TARGET
- * replaces one target, withdrawing an unsupported target in a suspended table.
- * SUSPEND restores host delivery but keeps the binding. The last source to suspend
- * withdraws the unusable target before KVM can release the file. The caller
+ * so the first forwarded IRQ can initialize the domain MSI table. Only the
+ * destination at target_index must be supported by the domain.
+ *
+ * Before withdrawing a target, issue SUSPEND for each IRQ routed to it.
+ * This keeps the binding and restores host delivery if the domain cannot
+ * use the new target. UPDATE_TARGET then replaces or clears the shared
+ * entry, including in tables with no IRQ routed to this target. The caller
  * must quiesce all MSI producers using the table when changing both words of a
  * live MRIF PTE because the update temporarily invalidates the entry. A NULL
  * vcpu_info restores the host MSI before disabling forwarding. If its pinned
@@ -186,6 +189,7 @@ struct riscv_iommu_ir_vcpu_info {
 		struct {
 			const struct riscv_iommu_ir_target *targets;
 			unsigned int nr_targets;
+			unsigned int target_index;
 		};
 		struct riscv_iommu_ir_target target;
 	};
