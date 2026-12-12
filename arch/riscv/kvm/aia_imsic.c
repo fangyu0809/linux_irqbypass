@@ -838,30 +838,34 @@ static int imsic_set_target(struct kvm_vcpu *vcpu, struct riscv_iommu_ir_target 
 	info.msi_addr_pattern = (next.gpa >> IMSIC_MMIO_PAGE_SHIFT) & ~info.msi_addr_mask;
 	info.target = next;
 
+	/* Move all affected sources to VFIO before withdrawing their shared PTE. */
+	if (next.type != RISCV_IOMMU_IR_TARGET_IMSIC) {
+		info.cmd = RISCV_IOMMU_IR_SUSPEND;
+		list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
+			if (irqfd->irq_bypass_vcpu != vcpu)
+				continue;
+			ret = imsic_restore_host_irq(irqfd, &info);
+			if (ret)
+				return ret;
+		}
+	}
+
+	info.cmd = RISCV_IOMMU_IR_UPDATE_TARGET;
 	list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
 		if (!irqfd->irq_bypass_vcpu)
 			continue;
 
-		if (next.type != RISCV_IOMMU_IR_TARGET_INVALID) {
-			info.cmd = RISCV_IOMMU_IR_UPDATE_TARGET;
-			ret = irq_set_vcpu_affinity(irqfd->producer->irq, &info);
-			if (!ret)
-				continue;
-			if (ret != -EOPNOTSUPP)
-				return ret;
-		}
-
-		/* Keep the domain's MSI table installed while VFIO delivers the IRQ. */
-		info.cmd = RISCV_IOMMU_IR_SUSPEND;
-		ret = imsic_restore_host_irq(irqfd, &info);
+		ret = irq_set_vcpu_affinity(irqfd->producer->irq, &info);
 		if (ret)
 			return ret;
 	}
 
 	*target = next;
-	/* A flat-only domain may become usable again when all VS-files return. */
+	/* Retry sources which can now reach this VS-file. */
 	if (retry) {
 		list_for_each_entry(irqfd, &aia->producers, vcpu_list) {
+			if (irqfd->irq_bypass_vcpu && irqfd->irq_bypass_vcpu != vcpu)
+				continue;
 			if (!list_empty(&irqfd->list) &&
 			    (!irqfd->irq_bypass_vcpu || !imsic_irqfd_forwarded(irqfd))) {
 				ret = kvm_riscv_irqfd_forward(irqfd);
@@ -1110,16 +1114,6 @@ static bool imsic_irqfd_is_msix(struct kvm_kernel_irqfd *irqfd)
 	return desc && desc->pci.msi_attrib.is_msix;
 }
 
-static bool imsic_targets_valid(struct kvm_aia *aia)
-{
-	for (unsigned int i = 0; i < aia->nr_targets; i++) {
-		if (aia->targets[i].type == RISCV_IOMMU_IR_TARGET_INVALID)
-			return false;
-	}
-
-	return true;
-}
-
 static struct kvm_vcpu *imsic_irqfd_route_vcpu(struct kvm *kvm,
 					       struct kvm_kernel_irq_routing_entry *irq_entry)
 {
@@ -1159,11 +1153,6 @@ static int imsic_irqfd_can_forward(struct kvm *kvm,
 	if (kvm->arch.aia.mode == KVM_DEV_RISCV_AIA_MODE_EMUL ||
 	    !imsic_irqfd_is_msix(irqfd))
 		return -EOPNOTSUPP;
-
-	if (!imsic_targets_valid(&kvm->arch.aia)) {
-		pr_debug("KVM: IMSIC IRQ bypass requires a target for every vIMSIC\n");
-		return -EOPNOTSUPP;
-	}
 
 	/* Leave guest messages that name no vIMSIC to software injection. */
 	*vcpu = imsic_irqfd_route_vcpu(kvm, irq_entry);
@@ -1216,17 +1205,29 @@ static int imsic_irqfd_forward(struct kvm_kernel_irqfd *irqfd,
 	if (ret)
 		return ret;
 
+	vcpu_info.target_index = vcpu->vcpu_idx;
 	vcpu_info.msi_addr_pattern = (vcpu->arch.aia_context.imsic_addr >> IMSIC_MMIO_PAGE_SHIFT) &
 				     ~vcpu_info.msi_addr_mask;
-	ret = irq_set_vcpu_affinity(irqfd->producer->irq, &vcpu_info);
+	if (aia->targets[vcpu->vcpu_idx].type == RISCV_IOMMU_IR_TARGET_INVALID)
+		ret = -EOPNOTSUPP;
+	else
+		ret = irq_set_vcpu_affinity(irqfd->producer->irq, &vcpu_info);
 	/* Keep VFIO irqfd delivery if the IRQ chip lacks a forwarding hook. */
 	if (ret == -ENOSYS)
 		return -EOPNOTSUPP;
+	if (ret == -EOPNOTSUPP && irqfd->irq_bypass_vcpu) {
+		/* Keep the binding when the new route needs host delivery. */
+		vcpu_info.cmd = RISCV_IOMMU_IR_SUSPEND;
+		vcpu_info.target = (struct riscv_iommu_ir_target){
+			.type = RISCV_IOMMU_IR_TARGET_INVALID,
+			.gpa = vcpu->arch.aia_context.imsic_addr,
+		};
+		ret = imsic_restore_host_irq(irqfd, &vcpu_info);
+	} else if (!ret && !imsic_irqfd_write_guest_msi(irqfd, irq_entry)) {
+		return -EOPNOTSUPP;
+	}
 	if (ret)
 		return ret;
-
-	if (!imsic_irqfd_write_guest_msi(irqfd, irq_entry))
-		return -EOPNOTSUPP;
 
 	irqfd->irq_bypass_vcpu = vcpu;
 
@@ -1251,29 +1252,25 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 	    !memcmp(&old->msi, &new->msi, sizeof(new->msi)))
 		return;
 
-	/*
-	 * Fast path: the producer stays forwarded and the new routing
-	 * still resolves to a vIMSIC. The active MSI page table covers
-	 * every vIMSIC page of the VM, so re-pointing the forwarding
-	 * vCPU and rewriting the device message is sufficient. No
-	 * IOMMU command is issued.
-	 */
+	/* A different MRIF may be unsupported by this IRQ's domain. */
 	if (irqfd->irq_bypass_vcpu &&
 	    !imsic_irqfd_can_forward(kvm, irqfd, new, &vcpu) &&
+	    (irqfd->irq_bypass_vcpu == vcpu ||
+	     kvm->arch.aia.targets[vcpu->vcpu_idx].type == RISCV_IOMMU_IR_TARGET_IMSIC) &&
 	    imsic_irqfd_write_guest_msi(irqfd, new)) {
 		irqfd->irq_bypass_vcpu = vcpu;
 		return;
 	}
 
-	if (irqfd->irq_bypass_vcpu && imsic_irqfd_forwarded(irqfd)) {
-		ret = kvm_riscv_irqfd_unforward(irqfd);
-		if (ret) {
-			kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", ret);
+	ret = imsic_irqfd_forward(irqfd, new);
+	if (ret == -EOPNOTSUPP && irqfd->irq_bypass_vcpu) {
+		int err = kvm_riscv_irqfd_unforward(irqfd);
+
+		if (err) {
+			kvm_riscv_aia_stop_vm(kvm, "restore host IRQ delivery", err);
 			return;
 		}
 	}
-
-	ret = imsic_irqfd_forward(irqfd, new);
 	if (ret && ret != -EOPNOTSUPP)
 		kvm_riscv_aia_stop_vm(kvm, "activate IMSIC IRQ bypass", ret);
 }
