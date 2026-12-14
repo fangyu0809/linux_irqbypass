@@ -321,7 +321,7 @@ static int riscv_iommu_ir_restore_host_msi(struct irq_data *data,
 		 * The source still writes its guest MSI. Fence the table before
 		 * teardown can recycle any of the VM's interrupt files.
 		 */
-		if (!msi_table->blocked) {
+		if (msi_table->root && !msi_table->blocked) {
 			for (unsigned int i = 0; i < msi_table->nr_ptes; i++)
 				WRITE_ONCE(msi_table->root[i].pte, 0);
 			dma_wmb();
@@ -347,9 +347,12 @@ static void riscv_iommu_ir_unbind(struct irq_data *data, struct riscv_iommu_info
 	lockdep_assert_held(&msi_table->lock);
 
 	data->chip_data = NULL;
-	info->nr_bound_irqs--;
-	if (!--msi_table->nr_bound_irqs)
+	if (!--msi_table->nr_bound_irqs && msi_table->root)
 		riscv_iommu_ir_deactivate(msi_table);
+	if (!--info->nr_bound_irqs) {
+		/* Publish the zero count before another table can bind this device. */
+		smp_store_release(&info->irq_table, NULL);
+	}
 }
 
 static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
@@ -361,7 +364,7 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 	unsigned long binding_id = (unsigned long)irq_data_get_irq_chip_data(data);
 	int ret;
 
-	/* Only account this IRQ against the currently attached table. */
+	/* Only account this IRQ against the activation that bound it. */
 	if (binding_id && binding_id != msi_table->binding_id)
 		return -EOPNOTSUPP;
 
@@ -393,7 +396,7 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 		   msi_table->msi_addr_mask != vcpu_info->msi_addr_mask ||
 		   msi_table->msi_addr_pattern != vcpu_info->msi_addr_pattern) {
 		return -EOPNOTSUPP;
-	} else if (msi_table->blocked) {
+	} else if (!msi_table->root || msi_table->blocked) {
 		if (vcpu_info->cmd == RISCV_IOMMU_IR_SUSPEND)
 			return riscv_iommu_ir_restore_host_msi(data, msi_table);
 		return vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD ? -EOPNOTSUPP : 0;
@@ -419,8 +422,10 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 
 	if (vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD) {
 		if (!binding_id) {
+			refcount_inc(&msi_table->refs);
 			msi_table->nr_bound_irqs++;
-			info->nr_bound_irqs++;
+			if (!info->nr_bound_irqs++)
+				WRITE_ONCE(info->irq_table, msi_table);
 			data->chip_data = (void *)msi_table->binding_id;
 		}
 		if (!irqd_is_forwarded_to_vcpu(data)) {
@@ -453,6 +458,7 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity_locked(struct irq_data *data,
 static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg)
 {
 	struct riscv_iommu_ir_vcpu_info *vcpu_info = arg;
+	bool forward = vcpu_info && vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD;
 	struct riscv_iommu_msi_table *msi_table;
 	struct riscv_iommu_info *info;
 	struct msi_desc *desc;
@@ -462,7 +468,7 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 	if (!vcpu_info && !irq_data_get_irq_chip_data(data))
 		return 0;
 
-	if (vcpu_info && vcpu_info->cmd != RISCV_IOMMU_IR_FORWARD &&
+	if (vcpu_info && !forward &&
 	    ((vcpu_info->cmd != RISCV_IOMMU_IR_UPDATE_TARGET &&
 	      vcpu_info->cmd != RISCV_IOMMU_IR_SUSPEND) || !irq_data_get_irq_chip_data(data)))
 		return -EINVAL;
@@ -472,15 +478,22 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 		return -EINVAL;
 
 	dev = msi_desc_to_dev(desc);
-	if (vcpu_info && vcpu_info->cmd == RISCV_IOMMU_IR_FORWARD &&
-	    (!dev_is_pci(dev) || !desc->pci.msi_attrib.is_msix))
+	if (forward && (!dev_is_pci(dev) || !desc->pci.msi_attrib.is_msix))
 		return -EOPNOTSUPP;
 
 	info = dev_iommu_priv_get(dev);
 	if (WARN_ON_ONCE(!info))
 		return -EINVAL;
 
-	scoped_guard(rcu) {
+	if (!forward) {
+		/* The binding pins its original table even after a detach. */
+		msi_table = READ_ONCE(info->irq_table);
+		if (WARN_ON_ONCE(!msi_table))
+			return -EINVAL;
+		raw_spin_lock(&msi_table->lock);
+	} else {
+		guard(rcu)();
+
 		/*
 		 * RCU keeps the table alive, but the device may switch domains before
 		 * the table is locked. Recheck the association under the lock.
@@ -499,6 +512,8 @@ static int riscv_iommu_ir_irq_set_vcpu_affinity(struct irq_data *data, void *arg
 
 	ret = riscv_iommu_ir_irq_set_vcpu_affinity_locked(data, info, vcpu_info, msi_table);
 	raw_spin_unlock(&msi_table->lock);
+	if (!vcpu_info && !ret)
+		riscv_iommu_msi_table_put(msi_table);
 
 	return ret;
 }
@@ -576,6 +591,7 @@ static void riscv_iommu_ir_irq_domain_free_irqs(struct irq_domain *domain,
 		struct irq_data *data = irq_domain_get_irq_data(domain, virq + i);
 		struct riscv_iommu_msi_table *table;
 		struct riscv_iommu_info *info;
+		unsigned long flags;
 
 		/* A successful unforward has already dropped the binding. */
 		if (!data || !data->chip_data)
@@ -587,21 +603,23 @@ static void riscv_iommu_ir_irq_domain_free_irqs(struct irq_domain *domain,
 		 * programming the device or touching a replacement table.
 		 */
 		info = dev_iommu_priv_get(msi_desc_to_dev(irq_data_get_msi_desc(data)));
-		guard(rcu)();
-		table = riscv_iommu_msi_table_rcu(info);
-		if (!table)
+		table = READ_ONCE(info->irq_table);
+		if (WARN_ON_ONCE(!table))
 			continue;
 
-		guard(raw_spinlock_irqsave)(&table->lock);
-		if (table != riscv_iommu_msi_table_rcu(info) ||
-		    table->binding_id != (unsigned long)data->chip_data)
+		raw_spin_lock_irqsave(&table->lock, flags);
+		if (WARN_ON_ONCE(table->binding_id != (unsigned long)data->chip_data)) {
+			raw_spin_unlock_irqrestore(&table->lock, flags);
 			continue;
+		}
 
 		if (irqd_is_forwarded_to_vcpu(data)) {
 			irqd_clr_forwarded_to_vcpu(data);
 			table->nr_forwarded_irqs--;
 		}
 		riscv_iommu_ir_unbind(data, info, table);
+		raw_spin_unlock_irqrestore(&table->lock, flags);
+		riscv_iommu_msi_table_put(table);
 	}
 
 	irq_domain_free_irqs_parent(domain, virq, nr_irqs);

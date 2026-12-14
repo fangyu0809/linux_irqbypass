@@ -1423,13 +1423,27 @@ static void riscv_iommu_iotlb_sync(struct iommu_domain *iommu_domain,
 	iommu_put_pages_list(&gather->freelist);
 }
 
+void riscv_iommu_msi_table_put(struct riscv_iommu_msi_table *table)
+{
+	if (refcount_dec_and_test(&table->refs))
+		kfree(container_of(table, struct riscv_iommu_domain, msi_table));
+}
+
 static void riscv_iommu_free_paging_domain(struct iommu_domain *iommu_domain)
 {
 	struct riscv_iommu_domain *domain = iommu_domain_to_riscv(iommu_domain);
+	struct riscv_iommu_msi_table *table = &domain->msi_table;
+	struct riscv_iommu_msipte *root;
 
 	WARN_ON(!list_empty(&domain->bonds));
 
 	synchronize_rcu();
+
+	/* Late IRQ teardown needs the binding state, but no longer needs the PTEs. */
+	scoped_guard(raw_spinlock_irqsave, &table->lock) {
+		root = table->root;
+		table->root = NULL;
+	}
 
 	if (domain->pscid > 0)
 		ida_free(&riscv_iommu_pscids, domain->pscid);
@@ -1437,8 +1451,8 @@ static void riscv_iommu_free_paging_domain(struct iommu_domain *iommu_domain)
 		ida_free(&riscv_iommu_gscids, domain->gscid);
 
 	pt_iommu_deinit(&domain->riscvpt.iommu);
-	iommu_free_pages(domain->msi_table.root);
-	kfree(domain);
+	iommu_free_pages(root);
+	riscv_iommu_msi_table_put(table);
 }
 
 bool riscv_iommu_msi_table_check_caps(struct riscv_iommu_msi_table *msi_table, u64 iommu_caps)
@@ -1533,6 +1547,20 @@ static int riscv_iommu_msi_table_alloc(struct riscv_iommu_domain *domain,
 	return 0;
 }
 
+static bool riscv_iommu_ir_can_attach(struct riscv_iommu_info *info,
+				      struct riscv_iommu_msi_table *table)
+{
+	struct riscv_iommu_msi_table *bound;
+
+	/*
+	 * A PCI reset may temporarily block the device and then restore its
+	 * table. A different domain must wait for the last unbind, which may
+	 * run under a different table lock. Pair with riscv_iommu_ir_unbind().
+	 */
+	bound = smp_load_acquire(&info->irq_table);
+	return !bound || bound == table;
+}
+
 static bool riscv_iommu_can_attach_paging_domain(struct iommu_domain *iommu_domain,
 						 struct device *dev,
 						 struct iommu_domain *old)
@@ -1559,7 +1587,7 @@ static bool riscv_iommu_can_attach_paging_domain(struct iommu_domain *iommu_doma
 	 * Per-device accounting allows other devices in the same IOMMU group
 	 * to move or roll back while this device has forwarded interrupts.
 	 */
-	if (new_is_s2 && old_msi_table && info->nr_bound_irqs)
+	if (!riscv_iommu_ir_can_attach(info, new_msi_table))
 		return false;
 	if (new_is_s2 && required_caps && (iommu->caps & required_caps) != required_caps)
 		return false;
@@ -1677,6 +1705,7 @@ riscv_iommu_domain_alloc_paging_flags(struct device *dev, u32 flags,
 	INIT_LIST_HEAD_RCU(&domain->bonds);
 	raw_spin_lock_init(&domain->lock);
 	raw_spin_lock_init(&domain->msi_table.lock);
+	refcount_set(&domain->msi_table.refs, 1);
 	mutex_init(&domain->mutex);
 	iommu = dev_to_iommu(dev);
 	cfg.common.hw_max_oasz_lg2 = 56;
@@ -1805,6 +1834,10 @@ static int riscv_iommu_attach_identity_domain(struct iommu_domain *iommu_domain,
 	dc.ta = RISCV_IOMMU_PC_TA_V;
 
 	flags = riscv_iommu_msi_tables_lock(old, NULL);
+	if (!riscv_iommu_ir_can_attach(info, NULL)) {
+		riscv_iommu_msi_tables_unlock(old, NULL, flags);
+		return -EBUSY;
+	}
 	info->dc = dc;
 	riscv_iommu_iodir_update(dev, &info->dc);
 	riscv_iommu_bond_unlink(old, dev);
