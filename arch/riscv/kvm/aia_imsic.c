@@ -11,6 +11,7 @@
 #include <linux/bitmap.h>
 #include <linux/irq.h>
 #include <linux/irqchip/riscv-imsic.h>
+#include <linux/irqdesc.h>
 #include <linux/kvm_host.h>
 #include <linux/kvm_irqfd.h>
 #include <linux/math.h>
@@ -998,6 +999,28 @@ static int imsic_irqfd_can_forward(struct kvm *kvm,
 	return 0;
 }
 
+static bool imsic_irqfd_write_guest_msi(struct kvm_kernel_irqfd *irqfd,
+					const struct kvm_kernel_irq_routing_entry *entry)
+{
+	struct irq_data *data = irq_get_irq_data(irqfd->producer->irq);
+	struct irq_desc *desc = irq_data_to_desc(data);
+	struct msi_msg msg = {
+		.address_hi = entry->msi.address_hi,
+		.address_lo = entry->msi.address_lo,
+		.data = entry->msi.data,
+	};
+
+	lockdep_assert_held(&irqfd->kvm->irqfds.lock);
+
+	/* Serialize the entire MSI-X update with IRQ masking and unmasking. */
+	guard(raw_spinlock_irqsave)(&desc->lock);
+	if (!irqd_is_forwarded_to_vcpu(data))
+		return false;
+
+	pci_write_msi_msg(data->irq, &msg);
+	return true;
+}
+
 static int imsic_irqfd_forward(struct kvm_kernel_irqfd *irqfd,
 			       struct kvm_kernel_irq_routing_entry *irq_entry)
 {
@@ -1009,11 +1032,6 @@ static int imsic_irqfd_forward(struct kvm_kernel_irqfd *irqfd,
 		.msi_addr_mask = imsic_msi_addr_mask(kvm),
 		.targets = aia->targets,
 		.nr_targets = aia->nr_targets,
-	};
-	struct msi_msg msg = {
-		.address_hi = irq_entry->msi.address_hi,
-		.address_lo = irq_entry->msi.address_lo,
-		.data = irq_entry->msi.data,
 	};
 	struct kvm_vcpu *vcpu;
 	int ret;
@@ -1030,7 +1048,9 @@ static int imsic_irqfd_forward(struct kvm_kernel_irqfd *irqfd,
 	if (ret)
 		return ret;
 
-	pci_write_msi_msg(irqfd->producer->irq, &msg);
+	if (!imsic_irqfd_write_guest_msi(irqfd, irq_entry))
+		return -EOPNOTSUPP;
+
 	irqfd->irq_bypass_vcpu = vcpu;
 
 	return 0;
@@ -1047,7 +1067,6 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 {
 	struct kvm *kvm = irqfd->kvm;
 	struct kvm_vcpu *vcpu;
-	struct msi_msg msg;
 	int ret;
 
 	if (old->type == KVM_IRQ_ROUTING_MSI &&
@@ -1060,16 +1079,12 @@ void kvm_arch_update_irqfd_routing(struct kvm_kernel_irqfd *irqfd,
 	 * still resolves to a vIMSIC. The active MSI page table covers
 	 * every vIMSIC page of the VM, so re-pointing the forwarding
 	 * vCPU and rewriting the device message is sufficient. No
-	 * IOMMU command is issued, so the IRQ descriptor lock is never
-	 * taken under irqfds.lock.
+	 * IOMMU command is issued.
 	 */
 	if (irqfd->irq_bypass_vcpu &&
-	    !imsic_irqfd_can_forward(kvm, irqfd, new, &vcpu)) {
+	    !imsic_irqfd_can_forward(kvm, irqfd, new, &vcpu) &&
+	    imsic_irqfd_write_guest_msi(irqfd, new)) {
 		irqfd->irq_bypass_vcpu = vcpu;
-		msg.address_hi = new->msi.address_hi;
-		msg.address_lo = new->msi.address_lo;
-		msg.data = new->msi.data;
-		pci_write_msi_msg(irqfd->producer->irq, &msg);
 		return;
 	}
 
